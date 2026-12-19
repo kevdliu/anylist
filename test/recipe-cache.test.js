@@ -1,18 +1,25 @@
 const {expect} = require('chai');
 const AnyList = require('../lib/index');
 
-// Offline: no credentials, no network. _getUserData is stubbed with the shape
-// of a decoded data/user-data/get response.
+// Offline: no credentials, no network. The HTTP client answers
+// data/user-data/get with an encoded response and accepts every write.
 describe('Recipe cache (offline)', () => {
 	let client;
 	let fetches;
 
 	function stubUserData(recipes) {
 		fetches = 0;
-		client._getUserData = async () => {
-			fetches++;
-			return {recipeDataResponse: {recipeDataId: 'data-1', recipes, recipeCollections: []}};
-		};
+		const body = new client.protobuf.PBUserDataResponse({
+			recipeDataResponse: {recipeDataId: 'data-1', recipes, recipeCollections: []},
+		}).toBuffer();
+		client.client = {post: async url => {
+			if (url === 'data/user-data/get') {
+				fetches++;
+				return {statusCode: 200, body};
+			}
+
+			return {};
+		}};
 	}
 
 	beforeEach(() => {
@@ -47,7 +54,6 @@ describe('Recipe cache (offline)', () => {
 
 	it('should give a recipe created before any read the account recipeDataId', async () => {
 		stubUserData([{identifier: 'r-pie', name: 'Pie'}]);
-		client.client = {post: async () => ({})};
 
 		const recipe = await client.createRecipe({name: 'Cake'});
 		await recipe.save();

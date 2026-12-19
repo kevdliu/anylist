@@ -17,10 +17,6 @@ const AnyList = require('anylist');
 
 const any = new AnyList({email: 'hi@here.com', password: 'password'});
 
-any.on('lists-update', lists => {
-  console.log('Lists were updated!');
-});
-
 any.login().then(async () => {
   await any.getLists();
 
@@ -109,6 +105,8 @@ any.login().then(async () => {
 
 ### Persistent Credentials Storage
 By default, the client ID and authentications tokens are encrypted with AES-256 encryption using your account password and then stored to disk. The default storage location is the `.anylist_credentials` file in the user home directory. If you wish to change the storage location, set the `credentialsFile` parameter of the `AnyList` constructor to the desired path. If you wish to disable persistent credentials storage, set the `credentialsFile` parameter to `null`.
+
+A copy of the account is saved to disk too, unencrypted, readable only by its owner (mode 600): `.anylist_user_data.json` in the user home directory. After a restart the client loads it and asks AnyList only for what changed since. Set the `userDataFile` parameter to change the location, or to `null` to keep the copy in memory only.
 
 
 ### Notes/Tips
