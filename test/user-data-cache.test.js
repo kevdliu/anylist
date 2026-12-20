@@ -320,6 +320,36 @@ describe('user data cache', function() {
 		expect(recipe.recipeDataId).to.equal('recipe-data');
 	});
 
+	it('keeps a meal plan date in any time zone', async function() {
+		respond = (request, res) => res.end(userData({
+			mealPlanningCalendarResponse: {
+				calendarId: 'calendar',
+				responseVersion: 1,
+				events: [{ identifier: 'dinner', calendarId: 'calendar', date: '2099-08-15' }],
+			},
+		}));
+		const timeZone = process.env.TZ;
+		try {
+			for (const zone of ['Pacific/Pago_Pago', 'America/Los_Angeles', 'Europe/Berlin', 'Asia/Kolkata', 'Pacific/Kiritimati']) {
+				process.env.TZ = zone;
+				// eslint-disable-next-line no-await-in-loop
+				const [event] = await anyList.getMealPlanningCalendarEvents(true);
+				expect(event._encode().date, zone).to.equal('2099-08-15');
+				expect(event.date.toISOString().slice(0, 10), zone).to.equal('2099-08-15');
+				expect(event.date.getDate(), zone).to.equal(15);
+				// A full timestamp is that instant, as before.
+				// eslint-disable-next-line no-await-in-loop
+				expect((await anyList.createEvent({ date: '2026-12-20T02:00:00Z' })).date.toISOString(), zone).to.equal('2026-12-20T02:00:00.000Z');
+			}
+		} finally {
+			if (timeZone === undefined) {
+				delete process.env.TZ;
+			} else {
+				process.env.TZ = timeZone;
+			}
+		}
+	});
+
 	it('leaves its data alone when a collection edit fails', async function() {
 		anyList._webSocketOpen = true;
 		const [collection] = await anyList.getRecipeCollections(true);
@@ -398,6 +428,260 @@ describe('user data cache', function() {
 		expect(lists.map(l => l.name)).to.deep.equal(['Groceries']);
 		const [, retried] = userDataRequests();
 		expect(formPart(retried.body, 'client_info')).to.not.equal(undefined);
+	});
+
+	describe('saving an item', function() {
+		const failNextUpdate = () => {
+			const ok = respond;
+			respond = (request, res) => {
+				if (request.url !== '/data/shopping-lists/update') {
+					return ok(request, res);
+				}
+
+				respond = ok;
+				res.statusCode = 500;
+				res.end();
+			};
+		};
+
+		// Hold the next update at the server; `arrived` resolves once it is in flight.
+		const holdNextUpdate = ({ fail = false } = {}) => {
+			const ok = respond;
+			let release;
+			const arrived = new Promise(resolve => {
+				respond = (request, res) => {
+					if (request.url !== '/data/shopping-lists/update') {
+						return ok(request, res);
+					}
+
+					respond = ok;
+					release = () => {
+						res.statusCode = fail ? 500 : 200;
+						res.end();
+					};
+
+					resolve();
+				};
+			});
+			return { arrived, release: () => release() };
+		};
+
+		const cases = [
+			{
+				name: 'sends a field set twice once',
+				async run(item) {
+					item.name = 'Oat milk';
+					item.name = 'Whole milk';
+					await item.save();
+				},
+				sent: [['set-list-item-name=Whole milk']],
+			},
+			{
+				name: 'sends only what changed since the last save',
+				async run(item) {
+					item.name = 'Oat milk';
+					await item.save();
+					item.checked = true;
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-checked=y']],
+			},
+			{
+				name: 'sends nothing when nothing changed',
+				async run(item) {
+					await item.save();
+				},
+				sent: [],
+			},
+			{
+				name: 'keeps a change made while a save is in flight',
+				async run(item) {
+					item.name = 'Oat milk';
+					const held = holdNextUpdate();
+					const saving = item.save();
+					await held.arrived;
+					item.checked = true;
+					held.release();
+					await saving;
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-checked=y']],
+			},
+			{
+				name: 'keeps a change made while two saves are in flight',
+				async run(item) {
+					item.name = 'Oat milk';
+					const held = holdNextUpdate();
+					const first = item.save();
+					const second = item.save();
+					await held.arrived;
+					item.checked = true;
+					held.release();
+					await Promise.all([first, second]);
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-checked=y']],
+			},
+			{
+				name: 'resends a failed save',
+				async run(item) {
+					item.name = 'Oat milk';
+					failNextUpdate();
+					await item.save().catch(() => {});
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-name=Oat milk']],
+			},
+			{
+				name: 'resends a failed save with a change made during it',
+				async run(item) {
+					item.name = 'Oat milk';
+					const held = holdNextUpdate({ fail: true });
+					const saving = item.save();
+					await held.arrived;
+					item.checked = true;
+					held.release();
+					await saving.catch(() => {});
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-name=Oat milk', 'set-list-item-checked=y']],
+			},
+			{
+				name: 'keeps a batch that could not be sent',
+				async run(item) {
+					item.name = 'Oat milk';
+					item.details = null;
+					await item.save().catch(() => {});
+					item.details = 'organic';
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk', 'set-list-item-details=organic']],
+			},
+			{
+				name: 'drops a failed batch that a later save sent',
+				async run(item) {
+					item.name = 'Oat milk';
+					const held = holdNextUpdate({ fail: true });
+					const failing = item.save();
+					await held.arrived;
+					item.name = 'Whole milk';
+					const saving = item.save();
+					held.release();
+					await failing.catch(() => {});
+					await saving;
+					item.checked = true;
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-name=Whole milk'], ['set-list-item-checked=y']],
+			},
+			{
+				name: 'keeps a custom category assigned while a failing save is in flight',
+				async run(item) {
+					item.categoryMatchId = 'dairy';
+					const held = holdNextUpdate({ fail: true });
+					const saving = item.save();
+					await held.arrived;
+					const assigning = item.assignToCustomCategory({ categoryGroupId: 'g', categoryId: 'c', matchId: 'custom' });
+					// Time for an assignment that doesn't wait for the save to finish first.
+					await new Promise(resolve => setTimeout(resolve, 50));
+					held.release();
+					await saving.catch(() => {});
+					await assigning;
+					item.checked = true;
+					await item.save();
+				},
+				sent: [['set-list-item-category-match-id=dairy'], ['update-list-item'], ['set-list-item-checked=y']],
+			},
+			{
+				name: 'sends the value a field had when save was called',
+				async run(item) {
+					item.name = 'Oat milk';
+					const saving = item.save();
+					item.name = 'Whole milk';
+					await saving;
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['set-list-item-name=Whole milk']],
+			},
+			{
+				name: 'keeps a category set after an assignment was called',
+				async run(item) {
+					const assigning = item.assignToCustomCategory({ categoryGroupId: 'g', categoryId: 'c', matchId: 'custom' });
+					item.categoryMatchId = 'dairy';
+					await Promise.all([assigning, item.save()]);
+				},
+				sent: [['update-list-item'], ['set-list-item-category-match-id=dairy']],
+			},
+			{
+				name: 'sends a store change after a category assignment called before it',
+				async run(item) {
+					const held = holdNextUpdate();
+					item.name = 'Oat milk';
+					const saving = item.save();
+					await held.arrived;
+					const assigning = item.assignToCustomCategory({ categoryGroupId: 'g', categoryId: 'c', matchId: 'custom' });
+					const storing = item.setStores(['costco']);
+					held.release();
+					await Promise.all([saving, assigning, storing]);
+				},
+				sent: [['set-list-item-name=Oat milk'], ['update-list-item'], ['add-list-item-store-id=costco']],
+			},
+			{
+				name: 'rejects an assignment it cannot encode',
+				async run(item) {
+					const result = item.assignToCustomCategory();
+					expect(result).to.be.an.instanceof(Promise);
+					await result.then(() => {
+						throw new Error('resolved');
+					}, () => {});
+				},
+				sent: [],
+			},
+			{
+				name: 'drops a failed change that a later category assignment sent',
+				async run(item) {
+					item.name = 'Oat milk';
+					const held = holdNextUpdate({ fail: true });
+					const saving = item.save();
+					await held.arrived;
+					const assigning = item.assignToCustomCategory({ categoryGroupId: 'g', categoryId: 'c', matchId: 'custom' });
+					held.release();
+					await saving.catch(() => {});
+					await assigning;
+					item.checked = true;
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['update-list-item'], ['set-list-item-checked=y']],
+			},
+			{
+				name: 'keeps a failed change when the assignment that carried it fails too',
+				async run(item) {
+					item.name = 'Oat milk';
+					const held = holdNextUpdate({ fail: true });
+					const saving = item.save();
+					await held.arrived;
+					failNextUpdate();
+					const assigning = item.assignToCustomCategory({ categoryGroupId: 'g', categoryId: 'c', matchId: 'custom' });
+					held.release();
+					await saving.catch(() => {});
+					await assigning.catch(() => {});
+					await item.save();
+				},
+				sent: [['set-list-item-name=Oat milk'], ['update-list-item'], ['set-list-item-name=Oat milk']],
+			},
+		];
+
+		for (const c of cases) {
+			it(c.name, async function() {
+				const item = anyList.createItem({ identifier: 'milk', listId: 'groceries', name: 'Milk' });
+				await c.run(item);
+				const sent = requests
+					.filter(r => r.url === '/data/shopping-lists/update')
+					.map(r => pb.PBListOperationList.decode(formPart(r.body, 'operations')).operations
+						.map(o => o.updatedValue ? `${o.metadata.handlerId}=${o.updatedValue}` : o.metadata.handlerId));
+				expect(sent).to.deep.equal(c.sent);
+			});
+		}
 	});
 
 	it('refreshes the access token once for concurrent 401s', async function() {
