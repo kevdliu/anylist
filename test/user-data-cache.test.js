@@ -231,6 +231,33 @@ describe('user data cache', function() {
 		expect(userDataRequests()).to.have.length(2);
 	});
 
+	it('makes a refresh during a sync wait for it', async function() {
+		anyList._webSocketOpen = true;
+		await anyList.getLists();
+		anyList._onWebSocketMessage('refresh-shopping-lists');
+		let release;
+		const syncArrived = new Promise(resolve => {
+			respond = (request, res) => {
+				release = () => res.end(userData({
+					shoppingListsResponse: {
+						newLists: [{ identifier: 'costco', name: 'Costco', timestamp: 2, items: [] }],
+						listResponses: [],
+					},
+				}));
+				resolve();
+			};
+		});
+
+		const first = anyList.getLists();
+		await syncArrived;
+		// The sync has cleared the stale mark; this refresh must still wait for it.
+		const second = anyList.getLists();
+		release();
+		await first;
+		expect((await second).map(l => l.name)).to.include('Costco');
+		expect(userDataRequests()).to.have.length(2);
+	});
+
 	it('fetches again when a write lands after a sync started', async function() {
 		anyList._webSocketOpen = true;
 		await anyList.getLists();
